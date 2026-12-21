@@ -108,20 +108,6 @@
 | 装精灵包 | 精灵包 → 选目录 →「预览（不写入）」→「安装到 MAS」 |
 | GitHub 连不上/很慢 | 诊断 → 「网络与端口检测」，看哪条通、哪条不通 |
 
-**怎么拿到 exe**（二选一）：
-
-```powershell
-# A. 自己打（需要 python.org 的 Python 3.10+，带 tcl/tk）
-.\build_exe.ps1
-
-# B. 手动打
-python -m pip install pyinstaller
-python -m PyInstaller --noconfirm --clean --onefile --windowed --name Bifrost Bifrost.py
-```
-
-产物在 `dist\Bifrost.exe`，单文件 13 MB 左右，丢到项目根目录（和 `bridge` 同级）双击就能用，
-目标机器不用装 Python。也可以直接 `python Bifrost.py` 跑源码。
-
 > 装完就完事：BIFROST 只在首次搭环境时用，之后直接双击游戏目录里的 `DDLC.exe` 进游戏，不必每次打开它。
 
 > 关于网络：程序里所有 GitHub 请求都走「镜像优先」策略——先 `gh-proxy.com`，慢了自动换直连、
@@ -141,14 +127,6 @@ python -m PyInstaller --noconfirm --clean --onefile --windowed --name Bifrost Bi
 
 装完直接点「启动桥接」即可，第 3、4 步也可以手动做（或直接用上面的 BIFROST）。
 
-**手动版**：
-
-```bash
-cd bridge
-python -m venv .venv
-.venv\Scripts\pip install -r requirements.txt      # Windows
-# source .venv/bin/activate && pip install -r requirements.txt   # macOS / Linux
-```
 
 ### 2. 配 AstrBot 侧
 
