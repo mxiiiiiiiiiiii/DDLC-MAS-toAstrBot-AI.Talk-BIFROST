@@ -387,7 +387,6 @@ MAS 大版本会调整 `game/` 结构，AstrBot 大版本可能改接口路径�
 - 仓库里**不含**任何个人配置：`bridge/config.json`、`bifrost_config.json` 均在 `.gitignore` 中，只提供 `*.example.json`。
 - 仓库里**不含**任何 Key / Token；文档中的示例一律写作占位符。
 - 仓库里**不含**本机路径与用户名；文档统一使用 `<DDLC 安装目录>` 这类写法。
-- 仓库里**不含**二进制产物（`dist/`、`build/`、`*.exe`），`Bifrost.exe` 只随 [Releases](/releases/latest) 里的 zip 分发。
 
 ## 合规与免责
 
