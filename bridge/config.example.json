@@ -1,7 +1,7 @@
 {
   "_说明": "复制成 config.json 再改。不要提交 config.json 到 git。",
 
-  "astrbot_base_url": "http://127.0.0.1:0000",
+  "astrbot_base_url": "http://127.0.0.1:6185",
   "astrbot_api_key": "请替换成你在 AstrBot 面板生成的 API Key",
   "astrbot_username": "monika_player",
   "astrbot_config_id": "",

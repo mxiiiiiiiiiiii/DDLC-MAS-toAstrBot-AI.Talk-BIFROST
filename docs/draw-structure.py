@@ -3,7 +3,7 @@
 import os
 from PIL import Image, ImageDraw, ImageFont
 
-W, H = 1840, 1300
+W, H = 1840, 1440
 BG = (246, 247, 250)
 INK = (28, 32, 38)
 GRAY = (100, 108, 120)
@@ -95,48 +95,52 @@ arrow(xs[2] + bw, mid, xs[3])
 text(62, by + bh + 14, "桥接层只做协议转换，不含任何模型调用——想换后端等于换插座，不用动墙。", 19, (70, 78, 90))
 
 # ---------------------------------------------------------------- ② 代码地图
-text(60, 500, "② 代码地图：2249 行分成六块", 26, INK, True)
+text(60, 500, "② 代码地图：2994 行分成六块", 26, INK, True)
 
 cards = [
-    ("基础与网络　61–270 行", "下载为什么不用等一晚上", [
-        "app_dir · load_cfg · save_cfg · to_int",
-        "port_open · http_json · port_from_url",
-        "_mirror_variants · fetch_json_any",
-        "download_file（slow_bps 慢速看门狗）"],
-     "镜像优先，直连不通自动换源", (46, 110, 190)),
-    ("MAS 安装　271–422 · 912–1133", "含本体 / 纯 Mod 两条路", [
+    ("基础与网络　61–314 行", "下载为什么不用等一晚上", [
+        "app_dir · find_bridge_dir · load_cfg · save_cfg",
+        "to_int · port_open · http_json（把 detail 透出来）",
+        "_mirror_variants · fetch_json_any（镜像优先）",
+        "download_file（Range 续传 + 慢速看门狗）"],
+     "换源不删半成品，断了下一次接着下", (46, 110, 190)),
+    ("MAS 探测与装子模组　315–681 行", "装前先列清单，确认才写盘", [
         "is_mas_dir · mas_roots · find_mas · mas_stats",
-        "mas_release · mas_bundle_assets",
-        "_mod_root_of · _plan_copy · merge_into_game",
-        "install_mas_bundle(mode=base|mod|auto)"],
-     "纯 Mod 只合并、不新建，只备份被覆盖的旧文件", (34, 118, 96)),
-    ("汉化　808–911 行（另有分散校验）", "换 rpa，不是换张图", [
-        "cn_state（rpa + tl/chinese + 说明文件）",
-        "latest_cn_patch · install_cn_patch",
-        "cn_snapshot · cn_diff",
-        "旧 rpa 备份到 _cn_backup_<时间戳>/"],
-     "合并后校验：中文条目或 chs*.rpa 被动了就拦你", (150, 96, 30)),
-    ("桥接控制　512–669 行", "起停一个子进程而已", [
-        "class Bridge：ready · deps_ok · running",
-        "read_cfg · write_cfg · start · stop · _pump",
-        "host_python · run_stream",
-        "start 走 uvicorn，stop 走 taskkill"],
-     "部署器不解析模型，只负责拉起进程、泵出日志", (24, 108, 142)),
-    ("AstrBot 探测　423–511 行", "找不到也能自己定位", [
-        "guess_astrbot_root（扫 C~J 盘）",
-        "find_instances（认 core/main.py）",
-        "read_dashboard_port（读 cmd_config.json）",
-        "read_key_hint（只读前缀，读不到明文）"],
-     "端口从配置文件里读，不猜、不写死 6185", (110, 70, 160)),
-    ("精灵包与备份　670–807 行", "装错要能退回来", [
-        "spritepack_scan · spritepack_category",
-        "spritepack_install（支持 dry-run）",
-        "backup_mas（game · saves · characters · 礼物）",
-        "每次安装写 install_<时间戳>.log"],
-     "装之前先预演文件数，装完给日志，出事按日志删", (158, 58, 96)),
+        "submod_state · submod_source（装没装、源在哪）",
+        "submod_scan（嗅探三种打包结构）",
+        "install_submod_items · install_submods（清 .rpyc）",
+        "ask_choice（模态选择框）"],
+     "旧版整目录备份成 *_bak_时间戳，不碰存档", (34, 118, 96)),
+    ("AstrBot 探测与桥接控制　682–928 行", "找不到也能自己定位", [
+        "guess_astrbot_root · find_instances",
+        "read_dashboard_port · read_key_hint（只读前缀）",
+        "class Bridge：ready · deps_ok · start · stop",
+        "host_python · run_stream（NO_WINDOW 不出黑框）"],
+     "端口从配置文件里读，不猜、不写死 6185", (24, 108, 142)),
+    ("精灵包 · 备份 · 卸载　929–1152 行", "装错要能退回来", [
+        "spritepack_scan · spritepack_category · spritepack_install",
+        "backup_mas（存档 / 角色 / 礼物 / 子模组）",
+        "backup_game_full（整包，跳过历次备份）",
+        "installed_submods · uninstall_submods（可还原）",
+        "mas_saves_dirs（game/saves 与 saves 都认）"],
+     "卸载＝挪走不是删除；备份不会把上次备份再打进去", (158, 58, 96)),
+    ("汉化与本体下载　1153–1509 行", "换 rpa，不是换张图", [
+        "cn_state · latest_cn_patch · install_cn_patch",
+        "mas_release · mas_bundle_assets（认 dlx / mod）",
+        "merge_into_game · install_mas_bundle",
+        "unpack_bundle（坏包检测 + 本地 zip 安装）",
+        "cn_snapshot · cn_diff（合并后校验中文在不在）"],
+     "纯 Mod 只合并、不新建，只备份被覆盖的旧文件", (150, 96, 30)),
+    ("主界面　1510–2954 行", "六个页签，一套状态机", [
+        "apply_ddlc_theme · ddlc_font · style_text（粉白皮）",
+        "class BifrostApp：6 个页签 + 29 个 on_*",
+        "on_install_submods / on_uninstall_submods",
+        "on_backup / on_backup_full / on_open_saves",
+        "on_test（先查 key 再发请求，不再裸抛 500）"],
+     "所有操作写进同一条 2500 行上限的滚动日志", (110, 70, 160)),
 ]
 
-cw, ch = 556, 246
+cw, ch = 556, 292
 for i, (t, s, ls, note, c) in enumerate(cards):
     x = 60 + (i % 3) * (cw + 26)
     y = 546 + (i // 3) * (ch + 22)
@@ -144,11 +148,11 @@ for i, (t, s, ls, note, c) in enumerate(cards):
 
 # ---------------------------------------------------------------- ③ UI
 uy = 546 + 2 * ch + 22 + 24
-text(60, uy, "③ 界面：BifrostApp 类（1136–2217 行）把上面六块装进六个页签", 26, INK, True)
+text(60, uy, "③ 界面：BifrostApp 类（1602–2954 行）把上面六块装进六个页签", 26, INK, True)
 
 tabs = [
     ("首页", "一键体检\n四个状态灯"),
-    ("游戏与汉化", "装本体 / 装补丁\n备份 / 启动游戏"),
+    ("游戏与汉化", "装本体 / 装补丁\n装·卸子模组 / 备份"),
     ("桥接器", "切目录 / 装依赖\n启停 / 探活 / 测试"),
     ("AstrBot", "扫盘探测\n启停 / 读端口"),
     ("精灵包", "扫描分类\n预演 / 安装"),

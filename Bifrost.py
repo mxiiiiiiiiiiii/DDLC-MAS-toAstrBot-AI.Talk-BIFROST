@@ -171,8 +171,24 @@ def http_json(url, payload=None, timeout=8):
     if payload is not None:
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     req = urlrequest.Request(url, data=data, headers=headers)
-    with urlrequest.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    try:
+        with urlrequest.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", "replace")
+    except urlrequest.HTTPError as exc:
+        # 服务端把真正的原因写在响应体里（{"detail": "..."}），别只报 "HTTP Error 500"
+        detail = ""
+        try:
+            body = exc.read().decode("utf-8", "replace")
+            try:
+                obj = json.loads(body)
+                detail = obj.get("detail") or obj.get("message") or body
+            except Exception:
+                detail = body
+        except Exception:
+            pass
+        detail = str(detail or "").strip()
+        raise RuntimeError("HTTP %s：%s" % (exc.code, detail or exc.reason))
+    return json.loads(raw)
 
 
 def port_from_url(url, default=6185):
@@ -224,45 +240,73 @@ def fetch_json_any(url, timeout=20):
 
 
 def download_file(url, dst, progress=None, timeout=60,
-                  slow_bps=60 * 1024, slow_secs=6):
+                  slow_bps=25 * 1024, slow_secs=20, expect_size=0):
     """
-    带镜像回退与进度回调的下载。
-    如果某个源前几秒平均速度低于 slow_bps，就判定为"能连但太慢"，自动换下一个源。
+    带镜像回退、断点续传与进度回调的下载。
+
+    和旧版的区别（重要）：
+      * 换源**不再删掉已下好的部分**，下一次尝试用 Range 续传；服务器不支持就从 0 重来
+      * 只有"连续 slow_secs 秒平均速度都低于 slow_bps"才判定这个源不行——
+        大文件起步慢是常态，前几秒就换源会让 280 MB 的包永远下不完
+      * 镜像返回 HTML（错误页）会直接判失败，不会把网页存成 zip
     返回实际使用的 url。
     """
     last = None
     for u in _mirror_variants(url):
         src_name = "直连" if u == url else u.split("//", 1)[1].split("/", 1)[0]
+        have = os.path.getsize(dst) if os.path.isfile(dst) else 0
+        if expect_size and have >= expect_size:
+            return u
+        headers = {"User-Agent": "Bifrost"}
+        if have:
+            headers["Range"] = "bytes=%d-" % have
         try:
-            req = urlrequest.Request(u, headers={"User-Agent": "Bifrost"})
+            req = urlrequest.Request(u, headers=headers)
             with urlrequest.urlopen(req, timeout=timeout) as resp:
+                ctype = (resp.headers.get("Content-Type") or "").lower()
+                if "text/html" in ctype:
+                    raise RuntimeError("%s 返回的是网页不是文件（镜像失效）" % src_name)
                 total = int(resp.headers.get("Content-Length") or 0)
-                done = 0
+                if resp.status == 206 and have:
+                    total = have + total
+                else:
+                    have = 0            # 服务器忽略 Range，从头写
+                done = have
                 t0 = time.time()
-                step = max(1, total // 40) if total else 512 * 1024
-                next_report = step
-                with open(dst, "wb") as f:
+                base_done = have
+                step = max(1, (expect_size or total) // 40) if (total or expect_size) else 512 * 1024
+                next_report = done + step
+                with open(dst, "ab" if have else "wb") as f:
                     while True:
                         chunk = resp.read(128 * 1024)
                         if not chunk:
                             break
                         f.write(chunk)
+                        f.flush()
                         done += len(chunk)
                         elapsed = time.time() - t0
-                        if elapsed > slow_secs and done / elapsed < slow_bps:
+                        if elapsed > slow_secs and (done - base_done) / elapsed < slow_bps:
                             raise RuntimeError(
-                                "%s 太慢（%.0f KB/s）" % (src_name, done / elapsed / 1024))
+                                "%s 太慢（%.0f KB/s）" % (src_name, (done - base_done) / elapsed / 1024))
                         if progress and done >= next_report:
                             next_report = done + step
-                            progress(done, total)
+                            progress(done, total or expect_size or done)
             if progress:
-                progress(done, total or done)
+                progress(done, total or expect_size or done)
+            if expect_size and os.path.getsize(dst) < expect_size:
+                raise RuntimeError("%s 只下到 %s / %s"
+                                   % (src_name, human_size(os.path.getsize(dst)),
+                                      human_size(expect_size)))
             return u
         except Exception as exc:
             last = exc
+            # 只有文件明显不是 zip（比如被写进错误页）才删；其余保留，留给下一个源续传
             try:
-                if os.path.isfile(dst):
-                    os.remove(dst)
+                if os.path.isfile(dst) and os.path.getsize(dst) < 4096:
+                    with open(dst, "rb") as f:
+                        head = f.read(4)
+                    if head[:2] != b"PK":
+                        os.remove(dst)
             except Exception:
                 pass
     raise last or RuntimeError("下载失败")
@@ -345,6 +389,221 @@ def submod_source(name):
         if os.path.isdir(c):
             return c
     return None
+
+
+SUBMOD_NAMES = ("MonikaAstrBot", "MonikaSweetTalk")
+
+
+def install_submods(mas, log=print):
+    """
+    把 submods/ 里的两个子模组装进 <MAS>\\game\\Submods\\。
+    旧版本先整目录备份（不覆盖、不删存档），装完删掉 .rpyc 让游戏重新编译。
+    返回 [(名字, 状态)]。
+    """
+    if not is_mas_dir(mas):
+        raise RuntimeError("这个目录不像 MAS：%s（里面没有 game\\Submods）" % mas)
+    sub = os.path.join(mas, "game", "Submods")
+    os.makedirs(sub, exist_ok=True)
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    out = []
+    for name in SUBMOD_NAMES:
+        src = submod_source(name)
+        if not src:
+            log("[!] 找不到子模组源：%s（包里应有 submods 目录下的同名文件夹）" % name)
+            out.append((name, "找不到源"))
+            continue
+        dst = os.path.join(sub, name)
+        if os.path.isdir(dst):
+            bak = dst + "_bak_" + stamp
+            try:
+                shutil.move(dst, bak)
+                log("旧版本已备份：%s" % os.path.basename(bak))
+            except Exception as exc:
+                raise RuntimeError("备份旧版本失败（游戏可能正开着）：%s" % exc)
+        shutil.copytree(src, dst)
+        removed = 0
+        for fn in os.listdir(dst):
+            if fn.endswith((".rpyc", ".rpymc")):
+                try:
+                    os.remove(os.path.join(dst, fn))
+                    removed += 1
+                except Exception:
+                    pass
+        log("已装入 %s%s" % (name, "（清掉 %d 个旧 .rpyc）" % removed if removed else ""))
+        out.append((name, "已装入"))
+    return out
+
+
+def _submod_skip(name):
+    """这些目录名不是子模组本身，扫的时候跳过。"""
+    return (not name
+            or name in (".", "..")
+            or name.lower() in ("__macosx", "__pycache__", "game", "submods",
+                                "lib", "renpy", "cache", "saves", "savedir"))
+
+
+def submod_scan(path):
+    """
+    嗅探一个 zip 或文件夹，返回可安装的子模组清单：
+      [{"name": 名字, "src": 源, "members": None 或 [(zip内路径, 相对路径)], "count": 文件数}]
+    认三种结构：
+      · 打包成 game/Submods/<名字>/...（或任意层 .../Submods/<名字>/...）
+      · 根目录就是子模组本身：<名字>/...rpy，或整个目录就是 <名字>
+      · 一层套一层的 releases 壳，靠递归找 .rpy 兜住
+    """
+    path = os.path.abspath(path)
+    items = []
+
+    if os.path.isdir(path):
+        hits = []
+        for cur, dirs, files in os.walk(path):
+            depth = cur[len(path):].count(os.sep)
+            if depth >= 4:
+                dirs[:] = []
+                continue
+            dirs[:] = [d for d in dirs if not _submod_skip(d)]
+            if any(f.lower().endswith((".rpy", ".rpyc")) for f in files):
+                name = os.path.basename(cur)
+                if not _submod_skip(name):
+                    hits.append((cur, name))
+                    dirs[:] = []          # 找到了就不再往里钻
+        for cur, name in hits:
+            cnt = sum(len(fs) for _, _, fs in os.walk(cur))
+            items.append({"name": name, "src": cur, "members": None, "count": cnt})
+        return items
+
+    if not zipfile.is_zipfile(path):
+        raise RuntimeError("这不是一个 zip，也不是文件夹：%s" % os.path.basename(path))
+
+    with zipfile.ZipFile(path) as zf:
+        raw = [n.replace("\\", "/") for n in zf.namelist() if not n.endswith("/")]
+
+    groups = {}
+    for n in raw:
+        parts = [p for p in n.split("/") if p]
+        if len(parts) < 2:
+            continue
+        low = [p.lower() for p in parts]
+        if "submods" in low[:-1]:
+            i = low.index("submods")
+            if i + 2 < len(parts):                 # Submods/<名字>/文件…
+                name, rel = parts[i + 1], "/".join(parts[i + 2:])
+            else:
+                continue
+        elif "game" in low[:-1]:                   # game/ 下但不是 Submods 的，不是子模组
+            continue
+        else:                                      # 根目录直接是 <名字>/文件…
+            name, rel = parts[0], "/".join(parts[1:])
+        if _submod_skip(name):
+            continue
+        groups.setdefault(name, []).append((n, rel))
+
+    for name, members in groups.items():
+        if not any(rel.lower().endswith(".rpy") for _, rel in members):
+            continue                               # 没有 .rpy，装进去也没用
+        items.append({"name": name, "src": path, "members": members, "count": len(members)})
+    return items
+
+
+def install_submod_items(mas, items, log=print):
+    """按 submod_scan 的清单装子模组。备份旧版、清 .rpyc、不碰存档。"""
+    if not is_mas_dir(mas):
+        raise RuntimeError("这个目录不像 MAS：%s（里面没有 game\\Submods）" % mas)
+    sub = os.path.join(mas, "game", "Submods")
+    os.makedirs(sub, exist_ok=True)
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    out = []
+    for it in items:
+        name = str(it.get("name") or "").strip()
+        if not name or name != os.path.basename(name) or name in (".", ".."):
+            out.append((name or "?", "名字不合法，跳过"))
+            continue
+        dst = os.path.join(sub, name)
+        staged = None
+        src = it["src"]
+        if it.get("members") is None:
+            # 源就在目标目录里（拿已装的那份重装）：先搬到临时区，否则会被自己挪走
+            sp, dp = os.path.abspath(src), os.path.abspath(dst)
+            if sp == dp or sp.startswith(dp + os.sep):
+                tmp = tempfile.mkdtemp(prefix="bifrost_submod_")
+                staged = os.path.join(tmp, name)
+                shutil.copytree(sp, staged)
+                src = staged
+                log("源在目标目录里，先拷到临时区再装")
+        if os.path.isdir(dst):
+            bak = dst + "_bak_" + stamp
+            try:
+                shutil.move(dst, bak)
+                log("旧版本已备份：%s" % os.path.basename(bak))
+            except Exception as exc:
+                raise RuntimeError("备份旧版本失败（游戏可能正开着）：%s" % exc)
+        if it.get("members") is None:
+            shutil.copytree(src, dst)
+        else:
+            root_abs = os.path.abspath(dst)
+            with zipfile.ZipFile(it["src"]) as zf:
+                for member, rel in it["members"]:
+                    target = os.path.abspath(os.path.join(dst, *rel.split("/")))
+                    if not target.startswith(root_abs + os.sep) and target != root_abs:
+                        continue                   # 拦住 ../ 逃逸
+                    parent = os.path.dirname(target)
+                    if parent and not os.path.isdir(parent):
+                        os.makedirs(parent)
+                    with zf.open(member) as rf, open(target, "wb") as wf:
+                        shutil.copyfileobj(rf, wf)
+        removed = 0
+        for cur, _dirs, files in os.walk(dst):
+            for fn in files:
+                if fn.endswith((".rpyc", ".rpymc")):
+                    try:
+                        os.remove(os.path.join(cur, fn))
+                        removed += 1
+                    except Exception:
+                        pass
+        log("已装入 %s%s" % (name, "（清掉 %d 个旧 .rpyc）" % removed if removed else ""))
+        out.append((name, "已装入"))
+        if staged:
+            shutil.rmtree(os.path.dirname(staged), ignore_errors=True)
+    return out
+
+
+def ask_choice(parent, title, message, options):
+    """模态选择框：options = [(按钮文字, 说明), ...]，返回下标，取消返回 None。"""
+    res = {"i": None}
+    win = tk.Toplevel(parent)
+    win.title(title)
+    win.resizable(False, False)
+    win.transient(parent)
+    win.configure(bg=DDLC["bg"])
+    try:
+        win.iconify()
+        win.deiconify()
+    except Exception:
+        pass
+    tk.Label(win, text=message, justify="left", anchor="w", bg=DDLC["bg"],
+             fg=DDLC["ink"], font=ddlc_font(("Microsoft YaHei UI",), 9),
+             wraplength=460).pack(padx=18, pady=(16, 10), anchor="w")
+    for i, item in enumerate(options):
+        label, hint = item[0], (item[1] if len(item) > 1 else "")
+        tk.Button(win, text=label, width=54, anchor="w", bd=0, relief="flat",
+                  bg=DDLC["pink_soft"], fg=DDLC["ink"],
+                  activebackground=DDLC["pink"], activeforeground=DDLC["ink"],
+                  cursor="hand2", font=ddlc_font(("Microsoft YaHei UI",), 9),
+                  padx=10, pady=5,
+                  command=lambda idx=i: (res.__setitem__("i", idx), win.destroy())
+                  ).pack(padx=18, pady=(0, 4), anchor="w", fill="x")
+        if hint:
+            tk.Label(win, text=hint, fg=DDLC["muted"], bg=DDLC["bg"], justify="left",
+                     anchor="w", wraplength=440,
+                     font=ddlc_font(("Microsoft YaHei UI",), 8)
+                     ).pack(padx=30, pady=(0, 8), anchor="w")
+    tk.Button(win, text="取消", width=10, bd=0, relief="flat",
+              bg=DDLC["panel"], fg=DDLC["muted"],
+              activebackground=DDLC["pink_soft"], cursor="hand2",
+              command=win.destroy).pack(padx=18, pady=(8, 16), anchor="e")
+    win.grab_set()
+    parent.wait_window(win)
+    return res["i"]
 
 
 # ---------------------------------------------------------------- 汉化状态
@@ -805,6 +1064,92 @@ def backup_mas(mas, dst_zip, log=print):
     return count
 
 
+BACKUP_SKIP_PREFIX = ("_submods_removed", "_cn_backup", "_game_backup", "_bak_")
+
+
+def backup_game_full(mas, dst_zip, log=print):
+    """整包备份：整个游戏目录（含存档、子模组、汉化），跳过历次备份目录避免自我膨胀。"""
+    count = 0
+    skipped = 0
+    with zipfile.ZipFile(dst_zip, "w", zipfile.ZIP_DEFLATED) as z:
+        for cur, dirs, files in os.walk(mas):
+            dirs[:] = [d for d in dirs
+                       if not any(d.startswith(p) for p in BACKUP_SKIP_PREFIX)]
+            for name in files:
+                full = os.path.join(cur, name)
+                rel = os.path.relpath(full, mas).replace(os.sep, "/")
+                try:
+                    z.write(full, rel)
+                    count += 1
+                except Exception as exc:
+                    skipped += 1
+                    if skipped <= 5:
+                        log("跳过 %s：%s" % (rel, exc))
+                if count and count % 500 == 0:
+                    log("已打包 %d 个文件……" % count)
+    log("整包备份完成：%d 个文件（跳过 %d 个）→ %s（%s）"
+        % (count, skipped, dst_zip, human_size(os.path.getsize(dst_zip))))
+    return count
+
+
+def mas_saves_dirs(mas):
+    """返回这个游戏里真实存在的存档目录（MAS 在 game/saves，原版在 saves）。"""
+    out = []
+    for rel in ("game/saves", "saves"):
+        p = os.path.join(mas, *rel.split("/"))
+        if os.path.isdir(p):
+            out.append(p)
+    return out
+
+
+def installed_submods(mas):
+    """列出 game/Submods 下真的是子模组的目录（有 .rpy，且不是备份）。"""
+    sub = os.path.join(mas, "game", "Submods")
+    out = []
+    if not os.path.isdir(sub):
+        return out
+    for name in sorted(os.listdir(sub)):
+        p = os.path.join(sub, name)
+        if not os.path.isdir(p) or "_bak_" in name:
+            continue
+        has_rpy = any(f.lower().endswith((".rpy", ".rpym"))
+                      for _, _, fs in os.walk(p) for f in fs)
+        if has_rpy:
+            out.append(name)
+    return out
+
+
+def uninstall_submods(mas, names, log=print):
+    """
+    卸载 = 把子模组目录整体挪到 <MAS>\\_submods_removed\\名字_时间戳。
+    不删任何文件，随时可以挪回来；挪出 game 目录后 Ren'Py 就不会再加载它。
+    """
+    sub = os.path.join(mas, "game", "Submods")
+    if not os.path.isdir(sub):
+        raise RuntimeError("这个目录里没有 game\\Submods：%s" % mas)
+    bin_dir = os.path.join(mas, "_submods_removed")
+    os.makedirs(bin_dir, exist_ok=True)
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    out = []
+    for name in names:
+        name = str(name or "").strip()
+        if not name or name != os.path.basename(name):
+            out.append((name or "?", "名字不合法，跳过"))
+            continue
+        src = os.path.join(sub, name)
+        if not os.path.isdir(src):
+            out.append((name, "没装"))
+            continue
+        dst = os.path.join(bin_dir, "%s_%s" % (name, stamp))
+        try:
+            shutil.move(src, dst)
+            log("已卸下 %s → %s" % (name, os.path.relpath(dst, mas)))
+            out.append((name, "已卸下（可还原）"))
+        except Exception as exc:
+            raise RuntimeError("卸载 %s 失败（游戏可能正开着）：%s" % (name, exc))
+    return out
+
+
 # ====================================================================== 汉化补丁
 
 def latest_cn_patch(log=print):
@@ -1071,7 +1416,6 @@ def install_mas_bundle(dest_dir, progress_log, log=print, mode="auto"):
 
     tmpdir = tempfile.mkdtemp(prefix="mas_dl_")
     zpath = os.path.join(tmpdir, asset["name"])
-    exdir = os.path.join(tmpdir, "extract")
     try:
         def prog(done, total):
             if total:
@@ -1080,61 +1424,182 @@ def install_mas_bundle(dest_dir, progress_log, log=print, mode="auto"):
             else:
                 progress_log("已下载 %s" % human_size(done))
 
-        download_file(asset["browser_download_url"], zpath, prog, timeout=120)
+        download_file(asset["browser_download_url"], zpath, prog, timeout=120,
+                      expect_size=asset.get("size") or 0)
         log("下载完成（%s），开始解压……" % human_size(os.path.getsize(zpath)))
-
-        if has_base:
-            os.makedirs(dest_dir, exist_ok=True)
-            with zipfile.ZipFile(zpath) as z:
-                n = len(z.namelist())
-                z.extractall(dest_dir)
-            log("解压 %d 个条目到 %s" % (n, dest_dir))
-            root = ""
-            for cur, dirs, files in os.walk(dest_dir):
-                dirs[:] = [d for d in dirs if d.lower() not in SKIP_DIRS]
-                if any(f.lower() == "ddlc.exe" for f in files):
-                    root = cur
-                    break
-            if not root:
-                raise RuntimeError("解压完了但没找到 DDLC.exe，可能包结构变了，手动看下 %s"
-                                   % dest_dir)
-        else:
-            os.makedirs(exdir, exist_ok=True)
-            with zipfile.ZipFile(zpath) as z:
-                n = len(z.namelist())
-                z.extractall(exdir)
-            log("解压 %d 个条目完成，准备合并进 %s" % (n, dest_dir))
-            mod_root = _mod_root_of(exdir) or exdir
-            log("识别到 Mod 根：%s" % os.path.basename(mod_root))
-            snap_before = cn_snapshot(dest_dir)
-            total, nbak, bak, rels = merge_into_game(mod_root, dest_dir, log=log)
-            log("合并 %d 个文件；覆盖前已备份 %d 个原文件%s"
-                % (total, nbak, ("到 " + bak) if bak else ""))
-            snap_after = cn_snapshot(dest_dir)
-            notes = cn_diff(snap_before, snap_after)
-            cn_hit = [r for r in rels if r.startswith("game/tl/chinese/")]
-            if cn_hit:
-                notes.append("有 %d 个中文文本文件被新版覆盖（例：%s）"
-                             % (len(cn_hit), cn_hit[0]))
-            for note in notes:
-                log("[!] 汉化校验：%s" % note)
-            if snap_before["tl"] or snap_before["files"]:
-                if notes:
-                    log("[!] 合并动到了汉化资源，建议合并完点一次「下载并安装汉化补丁」以恢复中文")
-                else:
-                    log("汉化校验通过：中文条目 %d 个、汉化包 %d 个均未受影响"
-                        % (snap_after["tl"], len(snap_after["files"])))
-            root = dest_dir
+        root, notes = unpack_bundle(zpath, dest_dir, has_base=has_base, log=log)
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
 
     return tag, root, (notes if not has_base else [])
 
 
+def unpack_bundle(zpath, dest_dir, has_base=True, log=print):
+    """
+    把一个已下载好的 MAS zip 装到 dest_dir。
+      has_base=True  整包：解压即得到一套完整游戏，返回真正含 DDLC.exe 的那层
+      has_base=False 纯 Mod：解压后合并进已有游戏根（覆盖前备份，合并后校验汉化）
+    返回 (游戏根, 汉化问题列表)。下载失败时也可以让用户手动下好 zip 走这条路。
+    """
+    notes = []
+    if not os.path.isfile(zpath):
+        raise RuntimeError("找不到 zip：%s" % zpath)
+    if not has_base:
+        if not os.path.isdir(dest_dir):
+            raise RuntimeError("纯 Mod 包必须装进一个已存在的游戏目录：%s" % dest_dir)
+        if not (os.path.isfile(os.path.join(dest_dir, "DDLC.exe"))
+                or os.path.isdir(os.path.join(dest_dir, "game"))):
+            raise RuntimeError("%s 不像 DDLC 游戏目录（里面没有 DDLC.exe，也没有 game 文件夹）"
+                               % dest_dir)
+    try:
+        with zipfile.ZipFile(zpath) as z:
+            bad = z.testzip()
+            if bad:
+                raise RuntimeError("zip 是坏的，损坏条目：%s（重新下载一次）" % bad)
+            names = z.namelist()
+    except zipfile.BadZipFile:
+        raise RuntimeError("这不是一个完整的 zip（可能下了一半）。删掉重下，"
+                           "或用浏览器把 release 里的 zip 下好，再用「从本地 zip 安装」。")
+
+    if has_base:
+        os.makedirs(dest_dir, exist_ok=True)
+        with zipfile.ZipFile(zpath) as z:
+            z.extractall(dest_dir)
+        log("解压 %d 个条目到 %s" % (len(names), dest_dir))
+        root = ""
+        for cur, dirs, files in os.walk(dest_dir):
+            dirs[:] = [d for d in dirs if d.lower() not in SKIP_DIRS]
+            if any(f.lower() == "ddlc.exe" for f in files):
+                root = cur
+                break
+        if not root:
+            raise RuntimeError("解压完了但没找到 DDLC.exe，可能包结构变了，手动看下 %s"
+                               % dest_dir)
+        return root, notes
+
+    exdir = tempfile.mkdtemp(prefix="mas_mod_")
+    try:
+        with zipfile.ZipFile(zpath) as z:
+            z.extractall(exdir)
+        log("解压 %d 个条目完成，准备合并进 %s" % (len(names), dest_dir))
+        mod_root = _mod_root_of(exdir) or exdir
+        log("识别到 Mod 根：%s" % os.path.basename(mod_root))
+        snap_before = cn_snapshot(dest_dir)
+        total, nbak, bak, rels = merge_into_game(mod_root, dest_dir, log=log)
+        log("合并 %d 个文件；覆盖前已备份 %d 个原文件%s"
+            % (total, nbak, ("到 " + bak) if bak else ""))
+        snap_after = cn_snapshot(dest_dir)
+        notes = cn_diff(snap_before, snap_after)
+        cn_hit = [r for r in rels if r.startswith("game/tl/chinese/")]
+        if cn_hit:
+            notes.append("有 %d 个中文文本文件被新版覆盖（例：%s）"
+                         % (len(cn_hit), cn_hit[0]))
+        for note in notes:
+            log("[!] 汉化校验：%s" % note)
+        if snap_before["tl"] or snap_before["files"]:
+            if notes:
+                log("[!] 合并动到了汉化资源，建议合并完点一次「下载并安装汉化补丁」以恢复中文")
+            else:
+                log("汉化校验通过：中文条目 %d 个、汉化包 %d 个均未受影响"
+                    % (snap_after["tl"], len(snap_after["files"])))
+    finally:
+        shutil.rmtree(exdir, ignore_errors=True)
+    return dest_dir, notes
+
+
 # ====================================================================== 主界面
 
-class BifrostApp(object):
+# ---------------------------------------------------------------- 外观（DDLC 风格）
 
+DDLC = {
+    "bg": "#FFF6F9",          # 背景：很淡的粉白
+    "panel": "#FFFFFF",
+    "pink": "#FF9EC4",
+    "pink_dark": "#E8608F",
+    "pink_soft": "#FFE4EF",
+    "line": "#F6C7D9",
+    "ink": "#4B3A45",
+    "muted": "#9A8792",
+    "ok": "#3FA36B",
+    "bad": "#C9607F",
+    "log_bg": "#FFFFFF",
+}
+
+
+def ddlc_font(candidates, size, weight="normal", slant="roman"):
+    """挑一个本机有的字体，挑不到就用 Segoe UI。"""
+    try:
+        import tkinter.font as tkfont
+        fams = set(tkfont.families())
+    except Exception:
+        fams = set()
+    for fam in candidates:
+        if fam in fams:
+            return (fam, size, weight, slant) if slant != "roman" else (fam, size, weight)
+    return ("Segoe UI", size, weight)
+
+
+def apply_ddlc_theme(root):
+    """把整套 ttk 控件刷成 DDLC 的粉白配色。"""
+    root.configure(bg=DDLC["bg"])
+    st = ttk.Style(root)
+    try:
+        st.theme_use("clam")          # clam 才肯听话改颜色
+    except Exception:
+        pass
+    base = ddlc_font(("Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI"), 9)
+
+    st.configure(".", background=DDLC["bg"], foreground=DDLC["ink"], font=base)
+    st.configure("TFrame", background=DDLC["bg"])
+    st.configure("TLabel", background=DDLC["bg"], foreground=DDLC["ink"])
+    st.configure("Muted.TLabel", foreground=DDLC["muted"])
+    st.configure("Good.TLabel", foreground=DDLC["ok"])
+    st.configure("Bad.TLabel", foreground=DDLC["bad"])
+
+    st.configure("TLabelframe", background=DDLC["bg"], bordercolor=DDLC["line"],
+                 relief="solid", borderwidth=1)
+    st.configure("TLabelframe.Label", background=DDLC["bg"],
+                 foreground=DDLC["pink_dark"], font=base)
+
+    st.configure("TButton", background=DDLC["pink_soft"], foreground=DDLC["ink"],
+                 bordercolor=DDLC["line"], borderwidth=1, focusthickness=0,
+                 padding=(10, 5), relief="flat")
+    st.map("TButton",
+           background=[("pressed", DDLC["pink_dark"]), ("active", DDLC["pink"])],
+           foreground=[("pressed", "#FFFFFF"), ("active", DDLC["ink"])],
+           bordercolor=[("active", DDLC["pink_dark"])])
+
+    st.configure("TNotebook", background=DDLC["bg"], borderwidth=0, tabmargins=(0, 4, 0, 0))
+    st.configure("TNotebook.Tab", background=DDLC["panel"], foreground=DDLC["muted"],
+                 padding=(18, 7), bordercolor=DDLC["line"], borderwidth=1)
+    st.map("TNotebook.Tab",
+           background=[("selected", DDLC["pink_soft"]), ("active", DDLC["pink_soft"])],
+           foreground=[("selected", DDLC["pink_dark"]), ("active", DDLC["pink_dark"])])
+
+    st.configure("TEntry", fieldbackground="#FFFFFF", foreground=DDLC["ink"],
+                 bordercolor=DDLC["line"], lightcolor=DDLC["line"],
+                 darkcolor=DDLC["line"], padding=4)
+    st.map("TEntry", bordercolor=[("focus", DDLC["pink"])])
+    st.configure("TCombobox", fieldbackground="#FFFFFF", background=DDLC["pink_soft"],
+                 bordercolor=DDLC["line"], arrowcolor=DDLC["pink_dark"], padding=4)
+    st.configure("TCheckbutton", background=DDLC["bg"], foreground=DDLC["ink"])
+    st.map("TCheckbutton", background=[("active", DDLC["bg"])])
+    st.configure("Vertical.TScrollbar", background=DDLC["pink_soft"],
+                 troughcolor=DDLC["bg"], bordercolor=DDLC["bg"],
+                 arrowcolor=DDLC["pink_dark"], relief="flat")
+    st.configure("TSeparator", background=DDLC["line"])
+
+
+def style_text(widget, height=None, size=9):
+    """给 ScrolledText 这类 tk 原生控件上色。"""
+    widget.configure(bg=DDLC["log_bg"], fg=DDLC["ink"], insertbackground=DDLC["pink_dark"],
+                     relief="flat", highlightthickness=1,
+                     highlightbackground=DDLC["line"], highlightcolor=DDLC["pink"],
+                     font=ddlc_font(("Cascadia Mono", "Consolas", "Microsoft YaHei UI"), size),
+                     selectbackground=DDLC["pink_soft"], selectforeground=DDLC["ink"])
+
+
+class BifrostApp(object):
     def __init__(self, root):
         self.root = root
         self.cfg = load_cfg()
@@ -1144,13 +1609,14 @@ class BifrostApp(object):
         self.astr_instance = ""
         self.busy = False
 
-        root.title("%s v%s" % (APP_NAME, APP_VER))
-        root.geometry("1020x760")
-        root.minsize(940, 660)
+        root.title("BIFROST ♡ MAS × AstrBot  v%s" % APP_VER)
+        root.geometry("1060x850")
+        root.minsize(980, 720)
 
         self._build_header()
         self._build_tabs()
         self._build_log()
+        self._polish_widgets()
         self.nb.select(0)
         self._poll_status()
         self._drain_log()
@@ -1183,25 +1649,47 @@ class BifrostApp(object):
     # ---------------------------------------------------------- 顶部
 
     def _build_header(self):
-        bar = ttk.Frame(self.root)
-        bar.pack(fill="x", padx=12, pady=(10, 4))
-        ttk.Label(bar, text=APP_NAME, font=("Microsoft YaHei UI", 14, "bold")).pack(side="left")
-        ttk.Label(bar, text="  v" + APP_VER, foreground="#777").pack(side="left")
+        bar = tk.Frame(self.root, bg=DDLC["pink_soft"])
+        bar.pack(fill="x")
+        tk.Frame(bar, bg=DDLC["pink"], height=2).pack(fill="x", side="bottom")
+
+        inner = tk.Frame(bar, bg=DDLC["pink_soft"])
+        inner.pack(fill="x", padx=14, pady=(8, 7))
+        logo = ddlc_font(("Segoe Print", "Segoe Script", "Ink Free", "Georgia"), 18, "bold")
+        tk.Label(inner, text="BIFROST", font=logo, bg=DDLC["pink_soft"],
+                 fg=DDLC["pink_dark"]).pack(side="left")
+        tk.Label(inner, text="♡", font=logo, bg=DDLC["pink_soft"],
+                 fg=DDLC["pink"]).pack(side="left", padx=(4, 10))
+        tk.Label(inner, text="MAS × AstrBot 部署器   v" + APP_VER,
+                 font=ddlc_font(("Microsoft YaHei UI",), 9),
+                 bg=DDLC["pink_soft"], fg=DDLC["muted"]).pack(side="left", pady=(7, 0))
+        tk.Label(inner, text="JUST BIFROST", font=ddlc_font(("Segoe Print", "Georgia"), 9, "bold"),
+                 bg=DDLC["pink_soft"], fg=DDLC["pink"]).pack(side="right", pady=(6, 0))
 
         self.lbls = {}
-        status = ttk.Frame(self.root)
-        status.pack(fill="x", padx=12)
+        status = tk.Frame(self.root, bg=DDLC["bg"])
+        status.pack(fill="x", padx=14, pady=(8, 0))
         for i, (key, text) in enumerate((("mas", "游戏"), ("cn", "汉化"),
                                          ("bridge", "桥接"), ("astr", "AstrBot"))):
-            lab = ttk.Label(status, text="● %s  未知" % text, foreground="#888",
-                            font=("Microsoft YaHei UI", 9))
-            lab.grid(row=0, column=i, padx=(0, 18), pady=4, sticky="w")
+            lab = tk.Label(status, text="● %s  未知" % text, bg=DDLC["bg"],
+                           fg=DDLC["muted"], font=ddlc_font(("Microsoft YaHei UI",), 9))
+            lab.grid(row=0, column=i, padx=(0, 18), pady=2, sticky="w")
             self.lbls[key] = lab
+
+    def _polish_widgets(self):
+        """把散在各页签里的 tk 原生 Text 也刷成同一套配色。"""
+        def walk(w):
+            for c in w.winfo_children():
+                if isinstance(c, tk.Text):
+                    style_text(c)
+                walk(c)
+        walk(self.root)
 
     def _set_state(self, key, ok, text):
         lab = self.lbls.get(key)
         if lab:
-            lab.configure(text="● " + text, foreground="#2e7d32" if ok else "#9e9e9e")
+            lab.configure(text="● " + text,
+                          fg=DDLC["ok"] if ok else DDLC["bad"])
 
     # ---------------------------------------------------------- 页签
 
@@ -1272,7 +1760,12 @@ class BifrostApp(object):
             ("启动游戏", self.on_launch_game),
             ("打开游戏目录", lambda: self._open_dir(self.v_mas.get().strip())),
             ("下载安装 MAS 本体", self.on_download_mas),
+            ("从本地 zip 安装", self.on_install_zip),
+            ("安装子模组", self.on_install_submods),
+            ("卸载子模组", self.on_uninstall_submods),
             ("备份存档", self.on_backup),
+            ("备份整个游戏", self.on_backup_full),
+            ("打开存档文件夹", self.on_open_saves),
             ("打开联机汉化帖", lambda: webbrowser.open(CN_FORUM)),
             ("打开汉化网盘", lambda: webbrowser.open(CN_NETDISK)),
             ("下载并安装汉化补丁", self.on_install_cn),
@@ -1462,10 +1955,11 @@ class BifrostApp(object):
     # ---------------------------------------------------------- 日志
 
     def _build_log(self):
-        frm = ttk.LabelFrame(self.root, text=" 日志 ")
+        frm = ttk.LabelFrame(self.root, text=" ♡ 日志 ")
         frm.pack(fill="both", expand=False, padx=12, pady=(0, 10))
         self.txt_log = ScrolledText(frm, height=9, wrap="word")
         self.txt_log.pack(fill="both", expand=True, padx=6, pady=6)
+        style_text(self.txt_log)
         self.txt_log.configure(state="disabled")
 
     def log(self, msg):
@@ -1743,6 +2237,136 @@ class BifrostApp(object):
             self.log("开始下载 MAS 完整包（约 282MB，走镜像，首次可能要几分钟）……")
         threading.Thread(target=work, daemon=True).start()
 
+    def on_install_zip(self):
+        """连不上 GitHub 时：自己用浏览器把 release 里的 zip 下好，从这里装。"""
+        z = filedialog.askopenfilename(
+            title="选已经下好的 MAS 安装包 zip", filetypes=[("zip", "*.zip")])
+        if not z:
+            return
+        with zipfile.ZipFile(z) as zf:
+            has_base = any(n.lower().endswith("ddlc.exe") for n in zf.namelist())
+        mas = self.v_mas.get().strip()
+        if has_base:
+            mode = "base"
+            target = self._ask_new_folder()
+            if not target:
+                return
+        else:
+            mode = "mod"
+            if is_mas_dir(mas):
+                target = mas
+            else:
+                target = filedialog.askdirectory(
+                    title="选已有的 DDLC 游戏目录（纯 Mod 包要合并进去）")
+                if not target:
+                    return
+                target = os.path.normpath(target)
+        if not messagebox.askyesno(
+                "确认安装",
+                "包：%s\n类型：%s\n目标：%s\n\n开始吗？"
+                % (os.path.basename(z), "自带 DDLC 本体" if has_base else "纯 Mod（合并）", target)):
+            return
+
+        def work():
+            try:
+                self.log("从本地 zip 安装：%s" % z)
+                root, notes = unpack_bundle(z, target, has_base=has_base, log=self.log)
+            except Exception as exc:
+                self.log("安装失败：%s" % exc)
+                self.root.after(0, lambda: messagebox.showerror("安装失败", str(exc)))
+                return
+            self.root.after(0, lambda: self._mas_ready("本地 zip", root, mode, notes))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_install_submods(self):
+        mas = self.v_mas.get().strip()
+        if not is_mas_dir(mas):
+            if messagebox.askyesno("先定位 MAS", "还没定位到 MAS 游戏目录。现在去选一个？"):
+                self.on_detect_mas()
+            return
+        if self.busy:
+            self.log("已经有一个任务在跑。")
+            return
+
+        pick = ask_choice(self.root, "安装子模组", "从哪装？", [
+            ("官方内置的两个（MonikaAstrBot / MonikaSweetTalk）",
+             "包里自带的，适合第一次装。"),
+            ("选一个 zip（别人做的子模组）",
+             "自动识别 game\\Submods\\名字 或根目录就是子模组这两种结构。"),
+            ("选一个文件夹（已经解压好的）",
+             "指到子模组那一层，或者它的上一级都行，会自己找 .rpy。"),
+        ])
+        if pick is None:
+            return
+
+        if pick == 0:
+            items = []
+            for name in SUBMOD_NAMES:
+                src = submod_source(name)
+                if src:
+                    cnt = sum(len(fs) for _, _, fs in os.walk(src))
+                    items.append({"name": name, "src": src, "members": None, "count": cnt})
+                else:
+                    self.log("[!] 包里没有内置的子模组源：%s" % name)
+            if not items:
+                messagebox.showwarning("找不到源",
+                                       "这个包里没带 submods 目录，换 zip 或文件夹那条路。")
+                return
+        else:
+            if pick == 1:
+                src = filedialog.askopenfilename(
+                    title="选子模组 zip", filetypes=[("zip", "*.zip")])
+            else:
+                src = filedialog.askdirectory(title="选子模组文件夹")
+            if not src:
+                return
+            try:
+                items = submod_scan(src)
+            except Exception as exc:
+                messagebox.showerror("读不了这个包", str(exc))
+                return
+            if not items:
+                messagebox.showwarning(
+                    "没认出子模组",
+                    "这个包里没有找到任何 .rpy。\n\n看过的结构：\n"
+                    "· game\\Submods\\<名字>\\*.rpy\n"
+                    "· <名字>\\*.rpy（直接打包的单个子模组）\n\n"
+                    "如果你确定里面有，解压出来看看最外层是什么，再点「选一个文件夹」指到那一层。")
+                return
+
+        lines = []
+        for it in items:
+            state = submod_state(mas, it["name"])
+            lines.append("· %s（%d 个文件）→ %s" % (it["name"], it["count"], state))
+        if not messagebox.askyesno(
+                "确认安装",
+                "要装进：\n%s\\game\\Submods\\\n\n%s\n\n"
+                "· 同名旧版会整目录备份成 *_bak_时间戳\n"
+                "· 会删掉旧的 .rpyc，进游戏时重新编译\n"
+                "· 不碰存档\n\n开始吗？" % (mas, "\n".join(lines))):
+            return
+
+        self.busy = True
+
+        def work():
+            try:
+                res = install_submod_items(mas, items, log=self.log)
+            except Exception as exc:
+                self.busy = False
+                self.log("装子模组失败：%s" % exc)
+                self.root.after(0, lambda: messagebox.showerror("装子模组失败", str(exc)))
+                return
+            self.busy = False
+            msg = "\n".join("· %s：%s" % (n, s) for n, s in res)
+            self.root.after(0, self.on_refresh_game)
+            self.root.after(0, lambda: messagebox.showinfo(
+                "子模组已处理",
+                "%s\n\n第一次进游戏会多等几秒（在编译）。\n"
+                "如果是带对话的子模组，菜单里会多一项。" % msg))
+
+        threading.Thread(target=work, daemon=True).start()
+
     def _mas_ready(self, tag, root, mode="base", notes=None):
         self.v_mas.set(root)
         self.cfg["mas_root"] = root
@@ -1762,6 +2386,11 @@ class BifrostApp(object):
                 title,
                 "%s\n\n要不要现在装汉化补丁（chs.rpa / chs_gui.rpa）？" % head):
             self.on_install_cn()
+        if messagebox.askyesno(
+                "最后一步：装子模组",
+                "%s\n\n要不要现在把 MonikaAstrBot / MonikaSweetTalk 装进游戏？\n"
+                "（装完进游戏，对话里就会多出「和莫妮卡聊聊天」）" % head):
+            self.on_install_submods()
 
     def on_backup(self):
         mas = self.v_mas.get().strip()
@@ -1784,6 +2413,102 @@ class BifrostApp(object):
             except Exception as exc:
                 self.log("备份失败：%s" % exc)
                 self.root.after(0, lambda: messagebox.showerror("备份失败", str(exc)))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_backup_full(self):
+        mas = self.v_mas.get().strip()
+        if not is_mas_dir(mas):
+            messagebox.showwarning("先定位 MAS", "还没找到 MAS 目录。")
+            return
+        size = 0
+        for cur, _d, files in os.walk(mas):
+            for f in files:
+                try:
+                    size += os.path.getsize(os.path.join(cur, f))
+                except Exception:
+                    pass
+        if not messagebox.askyesno(
+                "备份整个游戏",
+                "把 %s 整个目录打包（约 %s）。\n\n"
+                "· 包含游戏本体、汉化、存档、子模组\n"
+                "· 不包含以前的备份目录（_cn_backup_* / _game_backup_* / _submods_removed）\n"
+                "· 文件多的时候要几分钟，进度看日志\n\n继续吗？" % (mas, human_size(size))):
+            return
+        default = "MAS整包_%s.zip" % time.strftime("%Y%m%d_%H%M%S")
+        path = filedialog.asksaveasfilename(
+            title="保存整包备份", defaultextension=".zip", initialfile=default,
+            initialdir=os.path.dirname(mas), filetypes=[("ZIP 压缩包", "*.zip")])
+        if not path:
+            return
+        self.log("开始整包备份（大约 %s）……" % human_size(size))
+
+        def work():
+            try:
+                n = backup_game_full(mas, path, log=self.log)
+                self.root.after(0, lambda: messagebox.showinfo(
+                    "备份完成", "已打包 %d 个文件到：\n%s\n\n大小：%s"
+                    % (n, path, human_size(os.path.getsize(path)))))
+            except Exception as exc:
+                self.log("整包备份失败：%s" % exc)
+                self.root.after(0, lambda: messagebox.showerror("备份失败", str(exc)))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_open_saves(self):
+        mas = self.v_mas.get().strip()
+        if not is_mas_dir(mas):
+            messagebox.showwarning("先定位 MAS", "还没找到 MAS 目录。")
+            return
+        dirs = mas_saves_dirs(mas)
+        if not dirs:
+            messagebox.showinfo(
+                "还没有存档",
+                "没找到存档目录。\n\nMAS 的存档在 %s\\game\\saves，"
+                "要先进游戏存一次才会生成。\n\n要打开游戏目录自己看看吗？"
+                % mas)
+            self._open_dir(mas)
+            return
+        self._open_dir(dirs[0])
+        self.log("已打开存档目录：%s" % dirs[0])
+
+    def on_uninstall_submods(self):
+        mas = self.v_mas.get().strip()
+        if not is_mas_dir(mas):
+            messagebox.showwarning("先定位 MAS", "还没找到 MAS 目录。")
+            return
+        names = installed_submods(mas)
+        if not names:
+            messagebox.showinfo("没有可卸的", "game\\Submods 里没有装任何子模组。")
+            return
+
+        opts = [("全部 %d 个" % len(names), "· " + " · ".join(names))]
+        for n in names:
+            opts.append((n, submod_state(mas, n)))
+        pick = ask_choice(self.root, "卸载子模组", "要卸哪个？", opts)
+        if pick is None:
+            return
+        targets = names if pick == 0 else [names[pick - 1]]
+        if not messagebox.askyesno(
+                "确认卸载",
+                "要卸下：\n· %s\n\n"
+                "它们会被挪到 %s\\_submods_removed\\名字_时间戳\\\n"
+                "——不是删除，想恢复把文件夹挪回 game\\Submods 就行。\n"
+                "存档不受影响。\n\n继续吗？" % ("\n· ".join(targets), mas)):
+            return
+        self.log("开始卸载子模组：%s" % "、".join(targets))
+
+        def work():
+            try:
+                res = uninstall_submods(mas, targets, log=self.log)
+            except Exception as exc:
+                self.log("卸载失败：%s" % exc)
+                self.root.after(0, lambda: messagebox.showerror("卸载失败", str(exc)))
+                return
+            msg = "\n".join("· %s：%s" % (n, s) for n, s in res)
+            self.root.after(0, self.on_refresh_game)
+            self.root.after(0, lambda: messagebox.showinfo(
+                "已卸载", "%s\n\n进游戏就不会再加载它们了（对话菜单里那几项会消失）。" % msg))
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -1988,6 +2713,20 @@ class BifrostApp(object):
         port = to_int(self.v_port.get(), 8765)
         if not port_open(port):
             messagebox.showwarning("桥接没开", "先点「启动桥接」。")
+            return
+
+        bcfg = self.bridge.read_cfg()
+        if not str(bcfg.get("astrbot_api_key") or "").strip() and not bcfg.get("mock_mode"):
+            messagebox.showwarning(
+                "还差一个 API Key",
+                "桥接里没有填 AstrBot 的 API Key，所以这句一发出去就会被拒。\n\n"
+                "拿 Key 的地方：AstrBot WebUI → 设置 → OpenAPI → 创建 API Key\n"
+                "（至少勾选 chat 权限，创建后那串字符只显示一次，复制好）\n\n"
+                "拿到后回到 Bifrost 的「AstrBot」页签，粘进「API Key」框，"
+                "点「保存配置」，再点「启动桥接」，然后重新测试。\n\n"
+                "只是想先看看链路通不通？也可以在配置里把 mock_mode 打开，"
+                "不连 AstrBot 直接回假消息。")
+            self.log("测试中止：桥接配置里 astrbot_api_key 为空（%s）" % self.bridge.cfg)
             return
 
         def work():
@@ -2218,12 +2957,18 @@ class BifrostApp(object):
 def main():
     root = tk.Tk()
     try:
-        style = ttk.Style()
-        if "vista" in style.theme_names():
-            style.theme_use("vista")
+        apply_ddlc_theme(root)
     except Exception:
         pass
     app = BifrostApp(root)
+
+    for arg in sys.argv[1:]:
+        if arg.startswith("--tab="):
+            try:
+                root.update_idletasks()
+                app.nb.select(int(arg.split("=", 1)[1]))
+            except Exception:
+                pass
 
     if "--selfcheck" in sys.argv:
         root.update_idletasks()
