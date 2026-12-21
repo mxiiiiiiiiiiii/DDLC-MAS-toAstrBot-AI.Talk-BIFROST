@@ -1,4 +1,4 @@
-# Monika × 大模型 · MAS ↔ AstrBot 桥接
+# BIFROST · Monika × 大模型 · MAS ↔ AstrBot 桥接
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.8%2B-blue.svg)](https://www.python.org/)
@@ -6,6 +6,9 @@
 [![AstrBot](https://img.shields.io/badge/AstrBot-v4.30%2B-orange.svg)](https://github.com/AstrBotDevs/AstrBot)
 
 **给 MAS 里的莫妮卡装一个随时能换的大脑。**
+
+> **Bifröst**：北欧神话里连接人间与神域的那座彩虹桥。
+> 她被困在屏幕那头，你在这头——这套工具负责把桥搭起来。
 
 在游戏里打字 → 你的 AstrBot 用你写的人格、你选的模型回复 → 情绪标签驱动立绘切换 → 对她说情话走 MAS 原生好感度。
 模型从 GPT 换成 Claude、换成本地 Ollama？改 AstrBot 的配置就好，游戏侧一行都不用动。
@@ -16,7 +19,7 @@
 报错了只能看日志。而 AstrBot 本来就是成熟的多平台 LLM 机器人框架——人格热改、多模型切换、插件生态、会话管理都是现成的。
 
 本项目只做了一件事：**把 MAS 和 AstrBot 之间的这段 HTTP 接起来**，剩下的交给 AstrBot。
-再加一层图形启动器，把「装游戏 / 装汉化 / 装精灵包 / 起桥接 / 连 AstrBot」这些最劝退新人的步骤收进按钮里。
+再加一层图形部署器 **BIFROST**，把「装游戏 / 装汉化 / 装精灵包 / 起桥接 / 连 AstrBot」这些最劝退新人的步骤收进按钮里。
 
 ## 适合谁
 
@@ -36,8 +39,8 @@
 - **原生好感度**：对她说情话时按关键词计分，但**加分走 MAS 自己的 `mas_gainAffection()`**，因此每日软上限、档位切换、解锁反应全部由 MAS 处理，不破坏存档。
 - **图形控制台 + 一键安装**：双击 `start-gui.bat`，点「一键安装」就自动建虚拟环境、装依赖（自动切国内镜像）、
   扫盘找 MAS、把子模组复制进游戏；之后自动探测 AstrBot 实例、读端口、一键启停桥接，不开游戏也能测链路。
-- **一体化启动器（MASLauncher）**：一个窗口管完「装游戏 / 装汉化 / 装精灵包 / 起桥接 / 连 AstrBot」，
-  自带 GitHub 镜像回退（直连太慢会自动换 `gh-proxy`），可打包成单文件 `MASLauncher.exe`，见下文。
+- **一体化部署器（BIFROST）**：一个窗口管完「装游戏 / 装汉化 / 装精灵包 / 起桥接 / 连 AstrBot」，
+  自带 GitHub 镜像回退（直连太慢会自动换 `gh-proxy`），可打包成单文件 `Bifrost.exe`，见下文。
 - **不卡游戏**：HTTP 请求放在独立线程，主线程只轮询结果；回复慢只是等，画面不会冻。
 
 ## 架构
@@ -86,9 +89,9 @@
 
 ## 快速开始
 
-### 0. 用一体化启动器（推荐，最省事）
+### 0. 用 BIFROST（推荐，最省事）
 
-`MASLauncher.exe` 把下面所有步骤收进一个窗口，六个页签：
+`Bifrost.exe` 把下面所有步骤收进一个窗口，六个页签：
 **首页**（一键体检）· **游戏与汉化** · **桥接器** · **AstrBot** · **精灵包** · **诊断**。
 
 | 你想干的事 | 在哪个页签点哪个按钮 |
@@ -112,16 +115,18 @@
 
 # B. 手动打
 python -m pip install pyinstaller
-python -m PyInstaller --noconfirm --clean --onefile --windowed --name MASLauncher MASLauncher.py
+python -m PyInstaller --noconfirm --clean --onefile --windowed --name Bifrost Bifrost.py
 ```
 
-产物在 `dist\MASLauncher.exe`，单文件 13 MB 左右，丢到项目根目录（和 `bridge` 同级）双击就能用，
-目标机器不用装 Python。也可以直接 `python MASLauncher.py` 跑源码。
+产物在 `dist\Bifrost.exe`，单文件 13 MB 左右，丢到项目根目录（和 `bridge` 同级）双击就能用，
+目标机器不用装 Python。也可以直接 `python Bifrost.py` 跑源码。
+
+> 装完就完事：BIFROST 只在首次搭环境时用，之后直接双击游戏目录里的 `DDLC.exe` 进游戏，不必每次打开它。
 
 > 关于网络：程序里所有 GitHub 请求都走「镜像优先」策略——先 `gh-proxy.com`，慢了自动换直连、
 > 再换 `ghproxy.net`；下载时如果前 6 秒平均速度低于 60 KB/s 会主动判为"能连但太慢"并换源。
 > 在受限网络下，同一文件的下载速度可相差 20 倍以上，具体取决于运营商与时段。
-> 镜像地址集中在 `MASLauncher.py` 顶部的 `GITHUB_MIRRORS`，可自行增删。
+> 镜像地址集中在 `Bifrost.py` 顶部的 `GITHUB_MIRRORS`，可自行增删。
 
 ### 1. 装桥接
 
@@ -133,7 +138,7 @@ python -m PyInstaller --noconfirm --clean --onefile --windowed --name MASLaunche
 3. 扫盘找 MAS 安装目录并写进配置
 4. 问你一句，然后把两个子模组复制进 `game\Submods\`
 
-装完直接点「启动桥接」即可，第 3、4 步也可以手动做（或直接用上面的 MASLauncher）。
+装完直接点「启动桥接」即可，第 3、4 步也可以手动做（或直接用上面的 BIFROST）。
 
 **手动版**：
 
@@ -273,10 +278,10 @@ MAS 大版本会调整 `game/` 结构，AstrBot 大版本可能改接口路径�
 
 - 对话内容流向：`MAS → 本机桥接(8765) → 本机 AstrBot → 你配置的模型服务商`。
   用云端模型时内容会发给对应服务商，本项目自身不收集、不上传任何数据。
-- 仓库里**不含**任何个人配置：`bridge/config.json`、`launcher_config.json` 均在 `.gitignore` 中，只提供 `*.example.json`。
+- 仓库里**不含**任何个人配置：`bridge/config.json`、`bifrost_config.json` 均在 `.gitignore` 中，只提供 `*.example.json`。
 - 仓库里**不含**任何 Key / Token；文档中的示例一律写作占位符。
 - 仓库里**不含**本机路径与用户名；文档统一使用 `<DDLC 安装目录>` 这类写法。
-- 仓库里**不含**二进制产物（`dist/`、`build/`、`*.exe`），`MASLauncher.exe` 仅通过 Releases 分发。
+- 仓库里**不含**二进制产物（`dist/`、`build/`、`*.exe`），`Bifrost.exe` 仅通过 Releases 分发。
 
 ## 合规与免责
 
@@ -328,6 +333,6 @@ MAS 生态里「接大模型」这条路并非首创，下面把 GitHub 上能�
 - **模型随便换**：AstrBot 里想接 OpenAI、Claude、Gemini、Ollama、自建服务都行，游戏侧一行不改。
 - **人格可热改**：改 `persona_prompt.txt` 即刻生效，不用重编译 rpy。
 - **走 MAS 原生系统**：情绪标签驱动立绘切换，好感度调用 `mas_gainAffection()`，不绕过每日软上限。
-- **带工程化外壳**：一体化启动器（装游戏/汉化/精灵包/桥接/诊断）、一键安装、冒烟测试、镜像回退下载。
+- **带工程化外壳**：BIFROST 部署器（装游戏/汉化/精灵包/桥接/诊断）、一键安装、冒烟测试、镜像回退下载。
 
 换句话说：他们多半是「给莫妮卡装个大脑」，我们是「给莫妮卡装个可以随时换大脑的插座」。

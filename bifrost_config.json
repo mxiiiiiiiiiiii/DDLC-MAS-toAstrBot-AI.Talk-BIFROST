@@ -1,0 +1,12 @@
+{
+  "mas_root": "D:\\Games\\ddlc-win\\DDLC-1.1.1-pc",
+  "bridge_dir": "F:\\备份\\1123\\bridge",
+  "astrbot_root": "",
+  "astrbot_base_url": "http://127.0.0.1:6185",
+  "astrbot_api_key": "",
+  "astrbot_username": "monika_player",
+  "port": 8765,
+  "max_reply_chars": 260,
+  "history_limit": 8,
+  "spritepack_src": ""
+}
