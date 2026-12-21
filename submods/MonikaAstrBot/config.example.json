@@ -1,0 +1,5 @@
+{
+  "bridge_url": "http://127.0.0.1:8765/api/mas/chat",
+  "timeout": 150,
+  "input_length": 200
+}
