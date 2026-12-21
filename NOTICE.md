@@ -56,7 +56,7 @@ MAS 本体及其子模组的授权条件以其官方仓库声明的许可为准�
 - 不含任何个人配置文件（`bridge/config.json`、`bifrost_config.json` 已列入 `.gitignore`）
 - 不含任何 API Key、Token、账号密码；所有密钥由使用者自行配置，建议用环境变量
 - 不含本机路径、用户名、机器名等环境信息；文档中的路径一律写作 `<DDLC 安装目录>` 等形式
-- 不含打包产物（`Bifrost.exe`、`dist/`、`build/`），二进制仅通过 Releases 分发
+- 仅通过 Releases 分发
 
 ## 六、免责
 
