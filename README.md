@@ -1,3 +1,12 @@
+> [!WARNING]
+> **本项目已停止更新 / This project is discontinued**
+>
+> BIFROST 停止更新于 **2026-12**，最后一个版本 **v0.17.1224**。代码保留供参考与自用；
+> 不再新增功能，Issue 可能不再回复。
+>
+> Discontinued as of **Dec 2026**; the last release is **v0.17.1224**. Kept for reference.
+> No further updates, and issues may go unanswered.
+
 # BIFROST · Monika × 大模型 · MAS ↔ AstrBot 桥接
 
 [![Release](https://img.shields.io/badge/release-v0.17.1224-2f6f4f.svg)](/releases/latest)
